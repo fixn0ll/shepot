@@ -3,6 +3,7 @@ module stt_sherpa;
 import config : AppConfig, resolvePath;
 import i18n : tr;
 import sherpa_c;
+import std.algorithm.searching : canFind;
 import std.file : exists;
 import std.path : buildPath, dirName;
 import std.string : fromStringz, strip, toLower, toStringz;
@@ -128,7 +129,7 @@ class SherpaRecognizer : SttEngine {
     private const(SherpaOnnxOfflineRecognizer)* tryCreateRecognizer(string providerName) {
         SherpaOnnxOfflineRecognizerConfig rcfg;
         rcfg.feat_config.sample_rate = SAMPLE_RATE;
-        rcfg.feat_config.feature_dim = 80;
+        rcfg.feat_config.feature_dim = resolvedFeatureDim();
 
         auto tokensZ = m_tokens.toStringz();
         auto providerZ = providerName.toStringz();
@@ -234,6 +235,18 @@ class SherpaRecognizer : SttEngine {
         return m_modelType;
     }
 
+    private int resolvedFeatureDim() const {
+        auto encL = m_encoder.toLower();
+        auto ctcL = m_ctcModel.toLower();
+        if (m_modelType.canFind("gigaam")
+            || encL.canFind("gigaam") || encL.canFind("giga-am")
+            || ctcL.canFind("gigaam") || ctcL.canFind("giga-am"))
+        {
+            return 64;
+        }
+        return 80;
+    }
+
     override void unloadModel() {
         if (m_recognizer !is null) {
             m_api.destroyOfflineRecognizer(m_recognizer);
@@ -318,4 +331,22 @@ unittest {
     s.m_modelType = "whisper";
     assert(s.isEncDecMode() && !s.isCtcMode());
     assert(!s.supportsRemoteDownload());
+
+    s.m_modelType = "gigaam";
+    s.m_encoder = "";
+    s.m_ctcModel = "";
+    assert(s.resolvedFeatureDim() == 64);
+
+    s.m_modelType = "nemo_transducer";
+    s.m_encoder = "models/gigaam-v4-rnnt/encoder.int8.onnx";
+    assert(s.resolvedFeatureDim() == 64);
+
+    s.m_modelType = "nemo_ctc";
+    s.m_encoder = "";
+    s.m_ctcModel = "models/gigaam-multilingual-ctc-int8/model.int8.onnx";
+    assert(s.resolvedFeatureDim() == 64);
+
+    s.m_modelType = "sense_voice";
+    s.m_ctcModel = "models/sense-voice/model.int8.onnx";
+    assert(s.resolvedFeatureDim() == 80);
 }

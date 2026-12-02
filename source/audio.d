@@ -29,12 +29,24 @@ string[] listInputDevices() {
     return names;
 }
 
+/// Вычисляет новую ёмкость буфера с удвоением и ограничением сверху.
+private size_t computeNextCap(size_t curCap, size_t needed, size_t maxCap) pure nothrow @nogc {
+    if (needed > maxCap) needed = maxCap;
+    if (curCap >= needed) return curCap;
+    size_t next = curCap > 0 ? curCap : 1;
+    while (next < needed && next < maxCap) {
+        next = (next > maxCap / 2) ? maxCap : next * 2;
+    }
+    return next > maxCap ? maxCap : next;
+}
+
 /// Захват микрофона (16 кГц, моно, f32) через встроенный WinMM без аллокаций GC в коллбэке.
 struct AudioCapture {
     private enum int NumBuffers = 4;
     private enum int SamplesPerChunk = 800; // 50 мс при 16 кГц
     private enum int BytesPerChunk = SamplesPerChunk * short.sizeof;
     private enum size_t InitialCapSamples = SAMPLE_RATE * 16; // 16 сек (~64 КБ)
+    private enum size_t MaxCapSamples = SAMPLE_RATE * 60 * 10; // 10 минут макс. (~36.6 МБ)
 
     private HWAVEIN m_handle;
     private WAVEHDR[NumBuffers] m_headers;
@@ -207,30 +219,37 @@ struct AudioCapture {
         }
     }
 
-    private void onData(WAVEHDR* hdr) nothrow @nogc {
-        if (atomicLoad(m_closing)) return;
+    private void appendPcm(const(short)* pcm, size_t count) nothrow @nogc {
+        EnterCriticalSection(&m_cs);
+        scope (exit) LeaveCriticalSection(&m_cs);
 
-        if (atomicLoad(m_recording) && hdr.dwBytesRecorded >= short.sizeof) {
-            size_t count = hdr.dwBytesRecorded / short.sizeof;
-            auto pcm = cast(const(short)*) hdr.lpData;
+        if (m_len >= MaxCapSamples) return;
+        size_t avail = MaxCapSamples - m_len;
+        size_t toCopy = count < avail ? count : avail;
 
-            EnterCriticalSection(&m_cs);
-            if (m_len + count > m_cap) {
-                size_t newCap = m_cap * 2;
-                while (newCap < m_len + count) newCap *= 2;
+        if (m_len + toCopy > m_cap) {
+            size_t newCap = computeNextCap(m_cap, m_len + toCopy, MaxCapSamples);
+            if (newCap > m_cap) {
                 auto grown = cast(float*) realloc(m_buf, newCap * float.sizeof);
                 if (grown !is null) {
                     m_buf = grown;
                     m_cap = newCap;
                 }
             }
-            if (m_len + count <= m_cap) {
-                foreach (i; 0 .. count) {
-                    m_buf[m_len + i] = pcm[i] * (1.0f / 32768.0f);
-                }
-                m_len += count;
+        }
+        if (m_len + toCopy <= m_cap) {
+            foreach (i; 0 .. toCopy) {
+                m_buf[m_len + i] = pcm[i] * (1.0f / 32768.0f);
             }
-            LeaveCriticalSection(&m_cs);
+            m_len += toCopy;
+        }
+    }
+
+    private void onData(WAVEHDR* hdr) nothrow @nogc {
+        if (atomicLoad(m_closing)) return;
+
+        if (atomicLoad(m_recording) && hdr.dwBytesRecorded >= short.sizeof) {
+            appendPcm(cast(const(short)*) hdr.lpData, hdr.dwBytesRecorded / short.sizeof);
         }
 
         if (!atomicLoad(m_closing)) {
@@ -256,4 +275,9 @@ unittest {
     assert(!cap.isStreamOpen());
     assert(cap.stopAndTakeBuffer() is null);
     assert(cap.peekBuffer() is null);
+
+    assert(AudioCapture.MaxCapSamples == SAMPLE_RATE * 600);
+    assert(computeNextCap(100, 150, 1000) == 200);
+    assert(computeNextCap(600, 900, 1000) == 1000);
+    assert(computeNextCap(1000, 1500, 1000) == 1000);
 }

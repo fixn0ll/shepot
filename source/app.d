@@ -27,7 +27,7 @@ import std.stdio : stdout, writeln, writefln;
 import stt : WhisperRecognizer;
 import stt_engine : calcRms, isSpeechValid, SAMPLE_RATE, SttEngine, tailPreview;
 import stt_sherpa : SherpaRecognizer;
-import updater : checkLatestRelease, downloadAndLaunchUpdate, UpdateInfo;
+import updater : checkLatestRelease, cleanupStaleUpdateFiles, downloadAndLaunchUpdate, UpdateInfo;
 
 SttEngine createSttEngine(const ref AppConfig cfg) {
     if (normalizeEngine(cfg.engine) == "sherpa") {
@@ -97,14 +97,7 @@ private __gshared Mutex g_updMtx;
 private __gshared UpdateInfo g_latestUpd;
 private __gshared bool g_updBusy;
 
-private void updateCheckWorker(bool manual, bool withDelay) {
-    if (withDelay) {
-        import core.thread : Thread;
-        import core.time : msecs;
-        Thread.sleep(1500.msecs);
-        if (atomicLoad(g_state.workerExited)) return;
-    }
-
+private void updateCheckWorker(bool manual) {
     UpdateInfo info;
     string err;
     bool ok = checkLatestRelease(APP_VERSION, info, err);
@@ -121,13 +114,13 @@ private void updateCheckWorker(bool manual, bool withDelay) {
     uiNotifyUpdateCheck(manual, ok && info.available, info.latestTag, ok ? "" : err);
 }
 
-private void startUpdateCheck(bool manual, bool withDelay = false) {
+private void startUpdateCheck(bool manual) {
     g_updMtx.lock();
     bool busy = g_updBusy;
     if (!busy) g_updBusy = true;
     g_updMtx.unlock();
     if (busy) return;
-    spawn(&updateCheckWorker, manual, withDelay);
+    spawn(&updateCheckWorker, manual);
 }
 
 private void updateInstallWorker() {
@@ -471,7 +464,7 @@ private void workerLoop(shared(AudioCapture)* audioPtr, shared(SttEngine)* sttPt
                             if (recognizer is null || !atomicLoad(g_state.recording) || !recognizer.isLoaded()) return;
 
                             auto previewSamples = audio.peekBuffer(SAMPLE_RATE * 15);
-                            if (!isSpeechValid(previewSamples, 0.4, cfg.rmsThreshold)) return;
+                            if (!isSpeechValid(previewSamples, 0.4, curCfg.rmsThreshold)) return;
 
                             auto draft = recognizer.transcribe(previewSamples, null, null, &shouldAbortPreview);
                             if (atomicLoad(g_state.recording) && draft.length > 0) {
@@ -492,9 +485,9 @@ private void workerLoop(shared(AudioCapture)* audioPtr, shared(SttEngine)* sttPt
 
                             atomicStore(g_state.lastActivityMs, nowMs());
 
-                            if (!isSpeechValid(samples, cfg.minDurationSec, cfg.rmsThreshold)) {
+                            if (!isSpeechValid(samples, curCfg.minDurationSec, curCfg.rmsThreshold)) {
                                 uiLog(format(tr("[SKIP] %.2fs, RMS=%.5f (threshold: %.2fs / %.5f)", "[ПРОПУСК] %.2f сек, RMS=%.5f (порог: %.2f сек / %.5f)"),
-                                    dur, rms, cfg.minDurationSec, cfg.rmsThreshold));
+                                    dur, rms, curCfg.minDurationSec, curCfg.rmsThreshold));
                                 uiSetIdleStatus(true);
                                 uiSetVisual(VisualState.idle, tr("Silence / too short", "Тишина / слишком коротко"), 800);
                                 return;
@@ -532,7 +525,7 @@ private void workerLoop(shared(AudioCapture)* audioPtr, shared(SttEngine)* sttPt
                             auto mode = decodeInputMode(atomicLoad(g_state.inputModeCode));
                             int delayMs = atomicLoad(g_state.charDelayMs);
                             bool overwriteClip = atomicLoad(g_state.overwriteNonTextClipboard);
-                            typeText(text, mode, delayMs, cfg.clipboardRestoreDelayMs, method, overwriteClip);
+                            typeText(text, mode, delayMs, curCfg.clipboardRestoreDelayMs, method, overwriteClip);
                             uiSetLastPhrase(text);
                             uiLog(format(tr("[STT] (%.2fs, RMS=%.4f, %s): %s", "[STT] (%.2fс, RMS=%.4f, %s): %s"), dur, rms, method, text));
                             uiSetIdleStatus(true);
@@ -702,7 +695,7 @@ version (unittest) {
         atomicStore(g_state.previewBusy, false);
         atomicStore(g_state.workerExited, false);
         g_updMtx = new Mutex();
-        startUpdateCheck(false, true);
+        cleanupStaleUpdateFiles();
         atomicStore(g_state.unloadTimeoutMin, cfg.unloadTimeoutMin);
         atomicStore(g_state.inputModeCode, encodeInputMode(normalizeInputMode(cfg.inputMode)));
         atomicStore(g_state.charDelayMs, cfg.charDelayMs < 0 ? 0 : cfg.charDelayMs);
@@ -993,8 +986,8 @@ version (unittest) {
                     worker.send(WorkerCmd.preview);
                 }
             },
-            () {
-                startUpdateCheck(true, false);
+            (bool manual) {
+                startUpdateCheck(manual);
             },
             () {
                 startUpdateInstall();

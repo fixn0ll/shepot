@@ -8,7 +8,7 @@ import core.sys.windows.commdlg : GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHA
 import core.sys.windows.commctrl;
 import core.sys.windows.shellapi;
 import core.sys.windows.winbase : CloseHandle, CreateMutexW, FreeLibrary, GetFileType, GetLastError,
-    GetModuleHandleW, GetProcAddress, GetStdHandle, GlobalAlloc, GlobalLock, GlobalUnlock,
+    GetModuleHandleW, GetProcAddress, GetStdHandle, GlobalAlloc, GlobalFree, GlobalLock, GlobalUnlock,
     GMEM_MOVEABLE, LoadLibraryW, STD_OUTPUT_HANDLE;
 import core.sys.windows.wincon : ATTACH_PARENT_PROCESS, AttachConsole,
     SetConsoleCP, SetConsoleOutputCP;
@@ -101,6 +101,8 @@ private enum size_t ID_TIMER_IDLE = 1;
 private enum size_t ID_TIMER_CLICK = 2;
 private enum size_t ID_TIMER_HUD_HIDE = 3;
 private enum size_t ID_TIMER_PREVIEW = 4;
+private enum size_t ID_TIMER_STARTUP_UPDATE = 5;
+private enum UINT EM_SETLIMITTEXT_MSG = 0x00C5;
 
 enum VisualState : int {
     idle = 0,
@@ -234,7 +236,7 @@ private struct AppUiState {
     void delegate(bool) onWinAutoChange;
     void delegate() onIdleTick;
     void delegate() onPreviewTick;
-    void delegate() onCheckUpdates;
+    void delegate(bool) onCheckUpdates;
     void delegate() onInstallUpdate;
 
     HWND hwnd;
@@ -501,14 +503,21 @@ private bool setClipboardUtf16(const(wchar)[] utf16) {
     if (hMem is null) return false;
 
     auto dst = cast(wchar*) GlobalLock(hMem);
-    if (dst is null) return false;
+    if (dst is null) {
+        GlobalFree(hMem);
+        return false;
+    }
     if (utf16.length > 0) {
         memcpy(dst, utf16.ptr, utf16.length * wchar.sizeof);
     }
     dst[utf16.length] = 0;
     GlobalUnlock(hMem);
 
-    return SetClipboardData(CF_UNICODETEXT, cast(HANDLE) hMem) !is null;
+    if (SetClipboardData(CF_UNICODETEXT, cast(HANDLE) hMem) is null) {
+        GlobalFree(hMem);
+        return false;
+    }
+    return true;
 }
 
 bool copyTextToClipboard(string text) {
@@ -760,7 +769,7 @@ bool runTrayApp(
     void delegate(bool) onWinAutoChange,
     void delegate() onIdleTick,
     void delegate() onPreviewTick,
-    void delegate() onCheckUpdates = null,
+    void delegate(bool) onCheckUpdates = null,
     void delegate() onInstallUpdate = null
 ) {
     INITCOMMONCONTROLSEX icc;
@@ -1577,11 +1586,18 @@ private void flushPendingUi(HWND hwnd) {
         Shell_NotifyIconW(NIM_MODIFY, &g_ui.nid);
     }
 
-    foreach (line; logs) {
-        auto wline = (line ~ "\r\n").toUTF16z();
-        int len = GetWindowTextLengthW(g_ui.editLog);
-        SendMessageW(g_ui.editLog, EM_SETSEL, len, len);
-        SendMessageW(g_ui.editLog, EM_REPLACESEL, 0, cast(LPARAM) wline);
+    if (logs.length > 0) {
+        int curLen = GetWindowTextLengthW(g_ui.editLog);
+        if (curLen > 60_000) {
+            SendMessageW(g_ui.editLog, EM_SETSEL, 0, 30_000);
+            SendMessageW(g_ui.editLog, EM_REPLACESEL, 0, cast(LPARAM) ""w.ptr);
+        }
+        foreach (line; logs) {
+            auto wline = (line ~ "\r\n").toUTF16z();
+            int len = GetWindowTextLengthW(g_ui.editLog);
+            SendMessageW(g_ui.editLog, EM_SETSEL, len, len);
+            SendMessageW(g_ui.editLog, EM_REPLACESEL, 0, cast(LPARAM) wline);
+        }
     }
 }
 
@@ -2324,6 +2340,7 @@ private extern (Windows) LRESULT windowProc(HWND hwnd, UINT msg, WPARAM wParam, 
                 g_ui.editLog = CreateWindowExW(WS_EX_CLIENTEDGE, "EDIT"w.ptr, ""w.ptr,
                     WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY,
                     0, 0, 0, 0, hwnd, cast(HMENU) cast(size_t) ID_EDIT_LOG, hInst, null);
+                SendMessageW(g_ui.editLog, EM_SETLIMITTEXT_MSG, 256 * 1024, 0);
 
                 SendMessageW(g_ui.lblStatus, WM_SETFONT, cast(WPARAM) g_ui.fontTitle, TRUE);
                 SendMessageW(g_ui.btnModel, WM_SETFONT, cast(WPARAM) g_ui.fontBtnBold, TRUE);
@@ -2366,6 +2383,7 @@ private extern (Windows) LRESULT windowProc(HWND hwnd, UINT msg, WPARAM wParam, 
                 addTrayIcon(hwnd);
                 SetTimer(hwnd, ID_TIMER_IDLE, 5000, null);
                 SetTimer(hwnd, ID_TIMER_PREVIEW, 1100, null);
+                SetTimer(hwnd, ID_TIMER_STARTUP_UPDATE, 1500, null);
                 return 0;
 
             case WM_ERASEBKGND:
@@ -2455,6 +2473,9 @@ private extern (Windows) LRESULT windowProc(HWND hwnd, UINT msg, WPARAM wParam, 
                     if (g_ui.isDown && g_ui.livePreview && g_ui.modelLoaded && !g_ui.modelLoading && g_ui.onPreviewTick !is null) {
                         g_ui.onPreviewTick();
                     }
+                } else if (wParam == ID_TIMER_STARTUP_UPDATE) {
+                    KillTimer(hwnd, ID_TIMER_STARTUP_UPDATE);
+                    if (g_ui.onCheckUpdates !is null) g_ui.onCheckUpdates(false);
                 }
                 return 0;
 
@@ -2478,7 +2499,7 @@ private extern (Windows) LRESULT windowProc(HWND hwnd, UINT msg, WPARAM wParam, 
                 } else if (id == ID_BTN_OPEN_MODELS) {
                     openModelsDir(hwnd);
                 } else if (id == ID_BTN_CHECK_UPDATES || id == ID_TRAY_CHECK_UPDATES) {
-                    if (g_ui.onCheckUpdates !is null) g_ui.onCheckUpdates();
+                    if (g_ui.onCheckUpdates !is null) g_ui.onCheckUpdates(true);
                 } else if (id == ID_BTN_HOTKEY || id == ID_TRAY_HOTKEY) {
                     g_ui.capturingHotkey = true;
                     SetWindowTextW(g_ui.btnHotkey, tr(
@@ -2643,6 +2664,7 @@ private extern (Windows) LRESULT windowProc(HWND hwnd, UINT msg, WPARAM wParam, 
                 KillTimer(hwnd, ID_TIMER_CLICK);
                 KillTimer(hwnd, ID_TIMER_HUD_HIDE);
                 KillTimer(hwnd, ID_TIMER_PREVIEW);
+                KillTimer(hwnd, ID_TIMER_STARTUP_UPDATE);
                 if (g_ui.hudWnd !is null) {
                     DestroyWindow(g_ui.hudWnd);
                     g_ui.hudWnd = null;

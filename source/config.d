@@ -11,7 +11,7 @@ import std.process : environment;
 import std.array : replace;
 import std.string : strip, toLower, toUpper;
 
-enum string APP_VERSION = "0.1.3";
+enum string APP_VERSION = "0.1.4";
 
 struct AppConfig {
     string engine = "whisper";
@@ -408,7 +408,11 @@ string resolvePath(string p) {
 AppConfig loadConfig() {
     auto path = resolvePath("config.json");
     if (!exists(path)) return AppConfig.init;
-    return parseConfigJson(readText(path));
+    try {
+        return parseConfigJson(readText(path));
+    } catch (Exception) {
+        return AppConfig.init;
+    }
 }
 
 bool saveConfig(const ref AppConfig cfg) {
@@ -461,7 +465,12 @@ string serializeConfigJson(const ref AppConfig cfg) {
 
 AppConfig parseConfigJson(string content) {
     AppConfig cfg;
-    auto root = parseJSON(content);
+    JSONValue root;
+    try {
+        root = parseJSON(content);
+    } catch (Exception) {
+        return cfg;
+    }
     if (root.type != JSONType.object) return cfg;
 
     void str(string key, ref string dst) {
@@ -683,4 +692,7 @@ unittest {
     auto stripped = stripPrefixDir(buildNormalizedPath(tmpRoot, "models/test.bin"), tmpRoot);
     assert(stripped == "models/test.bin");
     assert(stripPrefixDir(buildNormalizedPath(tmpRoot, "models/test.bin"), buildPath(tmpRoot, "other")) == "");
+
+    assert(parseConfigJson("{broken") == AppConfig.init);
+    assert(parseConfigJson("") == AppConfig.init);
 }

@@ -3,13 +3,16 @@ module updater;
 import bootstrap : downloadFile;
 import config : APP_VERSION, appDataDir, exeDir;
 import i18n : tr;
-import std.algorithm.searching : canFind, endsWith;
-import std.array : split;
+import std.algorithm.searching : canFind, endsWith, startsWith;
+import std.array : replace, split;
 import std.conv : to;
-import std.file : exists, mkdirRecurse, thisExePath, write;
+import std.digest : LetterCase, toHexString;
+import std.digest.sha : SHA256;
+import std.file : exists, mkdirRecurse, remove, thisExePath, write;
 import std.json : JSONType, parseJSON;
 import std.path : buildPath;
 import std.process : Config, pipeProcess, Redirect, spawnProcess, wait;
+import std.stdio : File;
 import std.string : strip, toLower;
 
 private enum string GithubLatestReleaseUrl =
@@ -19,7 +22,9 @@ struct UpdateInfo {
     bool available;
     string latestTag;
     string setupUrl;
+    string setupSha256;
     string exeUrl;
+    string exeSha256;
     string htmlUrl;
 }
 
@@ -64,6 +69,40 @@ bool isInstalledApp() {
     return exists(buildPath(exeDir(), "unins000.exe"));
 }
 
+string escapeCmdPath(string p) {
+    return p.replace("%", "%%");
+}
+
+bool verifyFileSha256(string filePath, string expectedHex) {
+    auto exp = expectedHex.strip().toLower();
+    if (exp.length == 0) return true;
+    try {
+        SHA256 hash;
+        hash.start();
+        {
+            auto f = File(filePath, "rb");
+            foreach (ubyte[] chunk; f.byChunk(65536)) {
+                hash.put(chunk);
+            }
+        }
+        auto actual = toHexString!(LetterCase.lower)(hash.finish());
+        return actual == exp;
+    } catch (Exception) {
+        return false;
+    }
+}
+
+void cleanupStaleUpdateFiles() {
+    auto dir = appDataDir();
+    foreach (name; ["_ShepotSetup.exe", "_shepot_update.exe", "_apply_update.cmd"]) {
+        auto p = buildPath(dir, name);
+        try {
+            if (exists(p)) remove(p);
+        } catch (Exception) {
+        }
+    }
+}
+
 bool parseReleaseJson(string jsonText, string currentVersion, out UpdateInfo info) {
     auto root = parseJSON(jsonText);
     if (root.type != JSONType.object) return false;
@@ -84,8 +123,22 @@ bool parseReleaseJson(string jsonText, string currentVersion, out UpdateInfo inf
                 if (pName.type != JSONType.string || pUrl.type != JSONType.string) continue;
                 auto nl = pName.str.toLower();
                 if (!nl.endsWith(".exe")) continue;
-                if (nl.canFind("setup")) info.setupUrl = pUrl.str;
-                else if (nl == "shepot.exe") info.exeUrl = pUrl.str;
+
+                string digestHex;
+                if (auto pDig = "digest" in asset) {
+                    if (pDig.type == JSONType.string) {
+                        auto dl = pDig.str.strip().toLower();
+                        if (dl.startsWith("sha256:")) digestHex = dl["sha256:".length .. $];
+                    }
+                }
+
+                if (nl.canFind("setup")) {
+                    info.setupUrl = pUrl.str;
+                    info.setupSha256 = digestHex;
+                } else if (nl == "shepot.exe") {
+                    info.exeUrl = pUrl.str;
+                    info.exeSha256 = digestHex;
+                }
             }
         }
     }
@@ -127,14 +180,31 @@ bool checkLatestRelease(string currentVersion, out UpdateInfo info, out string e
     }
 }
 
+private bool downloadAndVerify(string url, string dstPath, string expectedSha256, void delegate(int pct) onProgress, string failDlMsg, out string err) {
+    if (!downloadFile(url, dstPath, onProgress)) {
+        err = failDlMsg;
+        return false;
+    }
+    if (!verifyFileSha256(dstPath, expectedSha256)) {
+        try {
+            if (exists(dstPath)) remove(dstPath);
+        } catch (Exception) {
+        }
+        err = tr("Update checksum verification failed.", "Ошибка проверки контрольной суммы обновления.");
+        return false;
+    }
+    return true;
+}
+
 bool downloadAndLaunchUpdate(const ref UpdateInfo info, void delegate(int pct) onProgress, out string err) {
     auto dataDir = appDataDir();
     mkdirRecurse(dataDir);
 
     if ((isInstalledApp() || info.exeUrl.length == 0) && info.setupUrl.length > 0) {
         auto setupPath = buildPath(dataDir, "_ShepotSetup.exe");
-        if (!downloadFile(info.setupUrl, setupPath, onProgress)) {
-            err = tr("Failed to download installer.", "Не удалось скачать установщик.");
+        if (!downloadAndVerify(info.setupUrl, setupPath, info.setupSha256, onProgress,
+                tr("Failed to download installer.", "Не удалось скачать установщик."), err))
+        {
             return false;
         }
         auto args = isInstalledApp()
@@ -150,23 +220,27 @@ bool downloadAndLaunchUpdate(const ref UpdateInfo info, void delegate(int pct) o
     }
 
     auto staged = buildPath(dataDir, "_shepot_update.exe");
-    if (!downloadFile(info.exeUrl, staged, onProgress)) {
-        err = tr("Failed to download update.", "Не удалось скачать обновление.");
+    if (!downloadAndVerify(info.exeUrl, staged, info.exeSha256, onProgress,
+            tr("Failed to download update.", "Не удалось скачать обновление."), err))
+    {
         return false;
     }
 
     auto curExe = thisExePath();
     auto batPath = buildPath(dataDir, "_apply_update.cmd");
+    auto escStaged = escapeCmdPath(staged);
+    auto escCur = escapeCmdPath(curExe);
     auto script =
         "@echo off\r\n" ~
+        "setlocal disabledelayedexpansion\r\n" ~
         "for /l %%i in (1,1,30) do (\r\n" ~
-        "  copy /y \"" ~ staged ~ "\" \"" ~ curExe ~ "\" >nul 2>&1 && goto run\r\n" ~
+        "  copy /y \"" ~ escStaged ~ "\" \"" ~ escCur ~ "\" >nul 2>&1 && goto run\r\n" ~
         "  ping -n 2 127.0.0.1 >nul\r\n" ~
         ")\r\n" ~
         "exit /b 1\r\n" ~
         ":run\r\n" ~
-        "del \"" ~ staged ~ "\" >nul 2>&1\r\n" ~
-        "start \"\" \"" ~ curExe ~ "\"\r\n" ~
+        "del \"" ~ escStaged ~ "\" >nul 2>&1\r\n" ~
+        "start \"\" \"" ~ escCur ~ "\"\r\n" ~
         "del \"%~f0\" >nul 2>&1\r\n";
     write(batPath, script);
     spawnProcess(["cmd.exe", "/c", batPath], null, Config.suppressConsole | Config.detached);
@@ -184,15 +258,37 @@ unittest {
         "tag_name": "v0.2.0",
         "html_url": "https://github.com/fixn0ll/shepot/releases/tag/v0.2.0",
         "assets": [
-            {"name": "ShepotSetup.exe", "browser_download_url": "https://example.com/ShepotSetup.exe"},
-            {"name": "shepot.exe", "browser_download_url": "https://example.com/shepot.exe"}
+            {
+                "name": "ShepotSetup.exe",
+                "digest": "sha256:AABBCCDD",
+                "browser_download_url": "https://example.com/ShepotSetup.exe"
+            },
+            {
+                "name": "shepot.exe",
+                "digest": "sha256:11223344",
+                "browser_download_url": "https://example.com/shepot.exe"
+            }
         ]
     }`;
     assert(parseReleaseJson(sample, "0.1.3", inf));
     assert(inf.available && inf.latestTag == "v0.2.0");
     assert(inf.setupUrl == "https://example.com/ShepotSetup.exe");
+    assert(inf.setupSha256 == "aabbccdd");
     assert(inf.exeUrl == "https://example.com/shepot.exe");
+    assert(inf.exeSha256 == "11223344");
 
     assert(parseReleaseJson(sample, "0.2.0", inf));
     assert(!inf.available);
+
+    assert(escapeCmdPath(`C:\Users\%TEMP%\a & b!c\shepot.exe`) == `C:\Users\%%TEMP%%\a & b!c\shepot.exe`);
+
+    import std.file : tempDir;
+    auto tmpFile = buildPath(tempDir(), "shepot_sha_test.bin");
+    scope (exit) if (exists(tmpFile)) remove(tmpFile);
+    write(tmpFile, "abc");
+    enum string shaAbc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    assert(verifyFileSha256(tmpFile, ""));
+    assert(verifyFileSha256(tmpFile, shaAbc));
+    assert(verifyFileSha256(tmpFile, "  BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD "));
+    assert(!verifyFileSha256(tmpFile, "0000"));
 }
