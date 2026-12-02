@@ -2,9 +2,11 @@ module stt_engine;
 
 import config : AppConfig;
 import std.algorithm.searching : canFind;
-import std.math : sqrt;
+import std.conv : to;
+import std.math : fabs, sqrt;
 import std.range : walkLength;
-import std.string : strip, toLower;
+import std.string : strip;
+import std.uni : toLower;
 import std.utf : stride;
 
 /// Частота дискретизации аудио, ожидаемая всеми STT-движками.
@@ -44,11 +46,52 @@ double calcRms(const(float)[] samples) {
     return sqrt(sum / samples.length);
 }
 
-/// Проверяет, проходит ли запись порог длительности и громкости.
+/// Проверяет, проходит ли запись порог длительности, громкости, пика и числа активных фреймов.
 bool isSpeechValid(const(float)[] samples, double minDurationSec, double rmsThreshold) {
     double duration = cast(double) samples.length / SAMPLE_RATE;
     if (duration < minDurationSec) return false;
-    return calcRms(samples) >= rmsThreshold;
+    if (calcRms(samples) < rmsThreshold) return false;
+
+    double peak = 0.0;
+    foreach (s; samples) {
+        double a = fabs(cast(double) s);
+        if (a > peak) peak = a;
+    }
+    if (peak < 0.018) return false;
+
+    enum size_t FrameSamples = SAMPLE_RATE / 20; // 50 мс при 16 кГц
+    double frameFloor = rmsThreshold > 0.005 ? rmsThreshold : 0.005;
+    size_t voicedFrames = 0;
+    for (size_t off = 0; off + FrameSamples <= samples.length; off += FrameSamples) {
+        if (calcRms(samples[off .. off + FrameSamples]) >= frameFloor) {
+            ++voicedFrames;
+        }
+    }
+    return voicedFrames >= 2;
+}
+
+private string cleanHallucinationWord(string text) {
+    enum string Punct = " \t\r\n.,!?;:-—…\"'«»()[]";
+    auto lower = toLower(text.strip());
+    dchar[] chars;
+    foreach (dchar c; lower) chars ~= c;
+    while (chars.length > 0 && Punct.canFind(chars[0])) chars = chars[1 .. $];
+    while (chars.length > 0 && Punct.canFind(chars[$ - 1])) chars = chars[0 .. $ - 1];
+    return to!string(chars);
+}
+
+/// Отсеивает типичные тихие галлюцинации-междометия (особенно у GigaAM на тишине).
+bool isLowEnergyHallucination(string text, double rms) {
+    if (rms >= 0.012) return false;
+    auto clean = cleanHallucinationWord(text);
+    if (clean.length == 0) return true;
+
+    static immutable string[] noiseInterjections = [
+        "ох", "ах", "эх", "ух", "ой", "эм", "хм", "мм",
+        "а", "о", "э", "у", "и", "м",
+        "uh", "um", "oh", "ah", "hm", "hmm", "mm",
+    ];
+    return noiseInterjections.canFind(clean);
 }
 
 /// Отсеивает типичные галлюцинации распознавателей на пустой/тихой речи.
@@ -100,9 +143,27 @@ unittest {
     float[8000] loud = 0.05f;
     assert(isSpeechValid(loud[], 0.3, 0.005));
 
+    // Постоянный фоновый шум микрофона должен отсекаться даже при низком rmsThreshold
+    float[SAMPLE_RATE] hiss = 0.003f;
+    assert(!isSpeechValid(hiss[], 0.3, 0.0015));
+
+    // Единичный короткий клик на фоне тишины (< 2 активных фреймов) должен отсекаться
+    float[SAMPLE_RATE] clickOnly = 0.0f;
+    clickOnly[0 .. 200] = 0.15f;
+    assert(!isSpeechValid(clickOnly[], 0.3, 0.0015));
+
+    // Тихая, но реальная речь (>= 2 фрейма с достаточной амплитудой) проходит
+    float[8000] quietSpeech = 0.0f;
+    quietSpeech[0 .. 3200] = 0.025f;
+    assert(isSpeechValid(quietSpeech[], 0.3, 0.005));
+
     assert(isHallucination("  Субтитры создавал DimaTorzok  "));
     assert(isHallucination("[Музыка]"));
     assert(!isHallucination("Привет, это тест диктовки."));
+    assert(isLowEnergyHallucination("Ох.", 0.007));
+    assert(isLowEnergyHallucination("Ах!", 0.009));
+    assert(!isLowEnergyHallucination("Ох.", 0.03));
+    assert(!isLowEnergyHallucination("Привет", 0.007));
     assert(tailPreview("Привет", 10) == "Привет");
     assert(tailPreview("Привет, мир!", 5) == "…мир!");
 }

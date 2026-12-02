@@ -25,7 +25,7 @@ import std.format : format;
 import std.path : baseName, dirName;
 import std.stdio : stdout, writeln, writefln;
 import stt : WhisperRecognizer;
-import stt_engine : calcRms, isSpeechValid, SAMPLE_RATE, SttEngine, tailPreview;
+import stt_engine : calcRms, isLowEnergyHallucination, isSpeechValid, SAMPLE_RATE, SttEngine, tailPreview;
 import stt_sherpa : SherpaRecognizer;
 import updater : checkLatestRelease, cleanupStaleUpdateFiles, downloadAndLaunchUpdate, UpdateInfo;
 
@@ -507,7 +507,7 @@ private void workerLoop(shared(AudioCapture)* audioPtr, shared(SttEngine)* sttPt
                                 uiSetVisual(VisualState.idle, tr("Recognition error", "Ошибка распознавания"), 1200);
                                 return;
                             }
-                            if (text.length == 0) {
+                            if (text.length == 0 || isLowEnergyHallucination(text, rms)) {
                                 uiLog(format(tr("[EMPTY] %.2fs, RMS=%.5f — speech not recognized / filtered", "[ПУСТО] %.2f сек, RMS=%.5f — речь не распознана / отфильтрована"), dur, rms));
                                 uiSetIdleStatus(true);
                                 uiSetVisual(VisualState.idle, tr("No speech detected", "Речь не распознана"), 900);

@@ -3,7 +3,7 @@ module config;
 import i18n : normalizeUiLanguage, tr;
 import std.algorithm.searching : canFind, endsWith;
 import std.conv : to;
-import std.file : dirEntries, exists, isDir, mkdirRecurse, readText, SpanMode, thisExePath, write;
+import std.file : dirEntries, exists, isDir, mkdirRecurse, readText, remove, SpanMode, thisExePath, write;
 import std.format : format;
 import std.json : JSONType, JSONValue, parseJSON;
 import std.path : baseName, buildNormalizedPath, buildPath, dirName, isAbsolute;
@@ -11,7 +11,7 @@ import std.process : environment;
 import std.array : replace;
 import std.string : strip, toLower, toUpper;
 
-enum string APP_VERSION = "0.1.4";
+enum string APP_VERSION = "0.1.5";
 
 struct AppConfig {
     string engine = "whisper";
@@ -35,7 +35,7 @@ struct AppConfig {
     string initialPrompt = "";
     int micDevice = -1;
     double minDurationSec = 0.3;
-    double rmsThreshold = 0.0015;
+    double rmsThreshold = 0.005;
     string inputMode = "sendinput";
     int charDelayMs = 3;
     int clipboardRestoreDelayMs = 120;
@@ -379,21 +379,50 @@ string exeDir() {
     return dirName(thisExePath());
 }
 
-/// Включает portable-режим (хранение рядом с exe), если рядом уже есть конфиг, DLL или маркер `portable`.
-bool isPortableMode() {
-    auto ed = exeDir();
+private __gshared int g_exeWritableCache = -1;
+
+private bool isDirWritable(string dir) {
+    if (g_exeWritableCache >= 0) return g_exeWritableCache == 1;
+    bool ok = false;
+    auto probe = buildPath(dir, ".shepot_write_test");
+    try {
+        write(probe, "");
+        remove(probe);
+        ok = true;
+    } catch (Exception) {
+        ok = false;
+    }
+    g_exeWritableCache = ok ? 1 : 0;
+    return ok;
+}
+
+private string selectAppDataDir(string ed, string localApp, bool hasPortableMarker, bool isInstalled, bool exeWritable) {
+    if (hasPortableMarker || (isInstalled && exeWritable)) return ed;
+    if (localApp.length > 0) return buildPath(localApp, "Shepot");
+    return ed;
+}
+
+private bool hasPortableMarkerDir(string ed) {
     return exists(buildPath(ed, "portable")) ||
            exists(buildPath(ed, "config.json")) ||
            exists(buildPath(ed, "whisper.dll")) ||
            exists(buildPath(ed, "sherpa-onnx-c-api.dll"));
 }
 
-/// Папка данных приложения: рядом с exe в portable-режиме, иначе `%LOCALAPPDATA%\Shepot`.
+/// Включает хранение рядом с exe (portable/установленная копия с правами записи).
+bool isPortableMode() {
+    auto ed = exeDir();
+    if (hasPortableMarkerDir(ed)) return true;
+    return exists(buildPath(ed, "unins000.exe")) && isDirWritable(ed);
+}
+
+/// Папка данных приложения: папка установки (если доступна для записи) или portable, иначе `%LOCALAPPDATA%\Shepot`.
 string appDataDir() {
-    if (isPortableMode()) return exeDir();
-    auto localApp = environment.get("LOCALAPPDATA", "");
-    if (localApp.length > 0) return buildPath(localApp, "Shepot");
-    return exeDir();
+    auto ed = exeDir();
+    bool hasMarker = hasPortableMarkerDir(ed);
+    bool isInstalled = !hasMarker && exists(buildPath(ed, "unins000.exe"));
+    bool writable = isInstalled ? isDirWritable(ed) : false;
+    return selectAppDataDir(ed, environment.get("LOCALAPPDATA", ""), hasMarker, isInstalled, writable);
 }
 
 string resolvePath(string p) {
@@ -695,4 +724,9 @@ unittest {
 
     assert(parseConfigJson("{broken") == AppConfig.init);
     assert(parseConfigJson("") == AppConfig.init);
+
+    assert(selectAppDataDir(`D:\Apps\Shepot`, `C:\Users\u\AppData\Local`, true, false, false) == `D:\Apps\Shepot`);
+    assert(selectAppDataDir(`D:\Games\Shepot`, `C:\Users\u\AppData\Local`, false, true, true) == `D:\Games\Shepot`);
+    assert(selectAppDataDir(`C:\Program Files\Shepot`, `C:\Users\u\AppData\Local`, false, true, false) == `C:\Users\u\AppData\Local\Shepot`);
+    assert(selectAppDataDir(`C:\Users\u\Desktop`, `C:\Users\u\AppData\Local`, false, false, false) == `C:\Users\u\AppData\Local\Shepot`);
 }
