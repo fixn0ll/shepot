@@ -11,19 +11,21 @@ import std.process : environment;
 import std.array : replace;
 import std.string : strip, toLower, toUpper;
 
-enum string APP_VERSION = "0.1.5";
+enum string APP_VERSION = "0.1.6";
+private enum string GigaV4Dir = "models/gigaam-v4-rnnt";
+private enum string GigaMultiDir = "models/gigaam-multilingual-ctc-int8";
 
 struct AppConfig {
-    string engine = "whisper";
+    string engine = "sherpa";
     string whisperDll = "whisper.dll";
     string modelPath = "models/ggml-large-v3-turbo-q5_0.bin";
     string sherpaDll = "sherpa-onnx-c-api.dll";
     string sherpaModelType = "nemo_transducer";
-    string sherpaEncoder = "";
-    string sherpaDecoder = "";
-    string sherpaJoiner = "";
+    string sherpaEncoder = GigaV4Dir ~ "/encoder.int8.onnx";
+    string sherpaDecoder = GigaV4Dir ~ "/decoder.onnx";
+    string sherpaJoiner = GigaV4Dir ~ "/joiner.onnx";
     string sherpaCtcModel = "";
-    string sherpaTokens = "";
+    string sherpaTokens = GigaV4Dir ~ "/tokens.txt";
     string language = "ru";
     int threads = 4;
     bool useGpu = true;
@@ -133,14 +135,11 @@ string modelRecommendation(string optId) {
     );
 }
 
-private enum string GigaV4Dir = "models/gigaam-v4-rnnt";
-private enum string GigaMultiDir = "models/gigaam-multilingual-ctc-int8";
-
 /// Возвращает идентификатор выбранного пресета модели для UI.
 string modelOptionId(const ref AppConfig cfg) {
     if (normalizeEngine(cfg.engine) == "sherpa") {
-        if (cfg.sherpaEncoder == GigaV4Dir ~ "/encoder.int8.onnx") return "sherpa:gigaam-v4-rnnt";
         if (cfg.sherpaCtcModel == GigaMultiDir ~ "/model.int8.onnx") return "sherpa:gigaam-multilingual";
+        if (cfg.sherpaCtcModel.length == 0 && cfg.sherpaEncoder == GigaV4Dir ~ "/encoder.int8.onnx") return "sherpa:gigaam-v4-rnnt";
         return "sherpa:custom";
     }
     return "whisper:" ~ cfg.modelPath;
@@ -536,6 +535,11 @@ AppConfig parseConfigJson(string content) {
     str("sherpaJoiner", cfg.sherpaJoiner);
     str("sherpaCtcModel", cfg.sherpaCtcModel);
     str("sherpaTokens", cfg.sherpaTokens);
+    if (cfg.sherpaCtcModel.length > 0 && ("sherpaEncoder" !in root)) {
+        cfg.sherpaEncoder = "";
+        cfg.sherpaDecoder = "";
+        cfg.sherpaJoiner = "";
+    }
     str("language", cfg.language);
     integer("threads", cfg.threads);
     boolean("useGpu", cfg.useGpu);
@@ -724,6 +728,9 @@ unittest {
 
     assert(parseConfigJson("{broken") == AppConfig.init);
     assert(parseConfigJson("") == AppConfig.init);
+    AppConfig defCfg;
+    assert(defCfg.engine == "sherpa");
+    assert(modelOptionId(defCfg) == "sherpa:gigaam-v4-rnnt");
 
     assert(selectAppDataDir(`D:\Apps\Shepot`, `C:\Users\u\AppData\Local`, true, false, false) == `D:\Apps\Shepot`);
     assert(selectAppDataDir(`D:\Games\Shepot`, `C:\Users\u\AppData\Local`, false, true, true) == `D:\Games\Shepot`);

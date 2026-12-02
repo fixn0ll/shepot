@@ -14,7 +14,7 @@ import core.sys.windows.wincon : ATTACH_PARENT_PROCESS, AttachConsole,
     SetConsoleCP, SetConsoleOutputCP;
 import core.sys.windows.basetsd : LONG_PTR, UINT_PTR;
 import core.sys.windows.windef : BOOL, BYTE, COLORREF, DWORD, ERROR_SUCCESS, FALSE, HBITMAP, HBRUSH,
-    HDC, HFONT, HGLOBAL, HHOOK, HICON, HKEY, HMENU, HMODULE, HPEN, HRGN, HRESULT, HWND, LPARAM,
+    HDC, HFONT, HGLOBAL, HHOOK, HICON, HKEY, HKL, HMENU, HMODULE, HPEN, HRGN, HRESULT, HWND, LPARAM,
     LRESULT, POINT, RECT, SIZE, TRUE, UINT, WORD, WPARAM;
 import core.sys.windows.winerror : ERROR_ALREADY_EXISTS;
 import core.sys.windows.wingdi;
@@ -43,7 +43,6 @@ private enum uint WM_APP_HOOK_CANCEL = WM_APP + 5;
 private enum uint WM_APP_UPDATE_READY = WM_APP + 6;
 private enum uint WM_APP_EXIT = WM_APP + 7;
 
-private enum int ID_BTN_HIDE = 101;
 private enum int ID_BTN_MODEL = 102;
 private enum int ID_PROGRESS = 103;
 private enum int ID_COMBO_MIC = 104;
@@ -243,7 +242,6 @@ private struct AppUiState {
     HWND btnNavMain;
     HWND btnNavSettings;
     HWND lblStatus;
-    HWND btnHide;
     HWND btnModel;
     HWND progressBar;
     HWND lblMic;
@@ -553,26 +551,43 @@ private void sendCtrlV() {
     SendInput(4, inputs.ptr, INPUT.sizeof);
 }
 
-private void sendReturnKey() {
+private extern (Windows) DWORD GetWindowThreadProcessId(HWND, DWORD*) nothrow;
+
+private void sendKeyEvent(WORD vk, WORD scan, DWORD flags) {
+    INPUT inp;
+    inp.type = INPUT_KEYBOARD;
+    inp.ki.wVk = vk;
+    inp.ki.wScan = scan;
+    inp.ki.dwFlags = flags;
+    SendInput(1, &inp, INPUT.sizeof);
+}
+
+void splitCharDelay(int delayMs, out int holdMs, out int gapMs) pure nothrow @nogc {
+    int d = delayMs < 0 ? 0 : delayMs;
+    holdMs = d >= 2 ? (d / 2) : d;
+    gapMs = d - holdMs;
+}
+
+private void sendReturnKey(int holdMs = 0) {
     WORD scRet = cast(WORD) MapVirtualKeyW(VK_RETURN, 0);
-    INPUT[2] inputs;
-    inputs[0].type = INPUT_KEYBOARD;
-    inputs[0].ki.wVk = VK_RETURN;
-    inputs[0].ki.wScan = scRet;
-
-    inputs[1].type = INPUT_KEYBOARD;
-    inputs[1].ki.wVk = VK_RETURN;
-    inputs[1].ki.wScan = scRet;
-    inputs[1].ki.dwFlags = KEYEVENTF_KEYUP;
-
-    SendInput(2, inputs.ptr, INPUT.sizeof);
+    sendKeyEvent(VK_RETURN, scRet, 0);
+    if (holdMs > 0) Thread.sleep(msecs(holdMs));
+    sendKeyEvent(VK_RETURN, scRet, KEYEVENTF_KEYUP);
 }
 
 private void typeUnicodeDirect(string text, int charDelayMs) {
     auto utf16 = toUTF16(text);
     if (utf16.length == 0) return;
 
-    int delay = charDelayMs < 0 ? 0 : charDelayMs;
+    int holdMs, gapMs;
+    splitCharDelay(charDelayMs, holdMs, gapMs);
+
+    HWND fg = GetForegroundWindow();
+    DWORD fgTid = fg !is null ? GetWindowThreadProcessId(fg, null) : 0;
+    HKL hkl = GetKeyboardLayout(fgTid);
+    bool capsOn = (GetKeyState(VK_CAPITAL) & 1) != 0;
+    WORD scLShift = cast(WORD) MapVirtualKeyExW(VK_LSHIFT, 0, hkl);
+
     size_t i = 0;
     while (i < utf16.length) {
         wchar ch = utf16[i];
@@ -580,25 +595,47 @@ private void typeUnicodeDirect(string text, int charDelayMs) {
             if (i + 1 < utf16.length && utf16[i + 1] == '\n') {
                 ++i;
             }
-            sendReturnKey();
+            sendReturnKey(holdMs);
         } else if (ch == '\n') {
-            sendReturnKey();
+            sendReturnKey(holdMs);
         } else {
-            INPUT[2] inputs;
-            inputs[0].type = INPUT_KEYBOARD;
-            inputs[0].ki.wScan = ch;
-            inputs[0].ki.dwFlags = KEYEVENTF_UNICODE;
+            bool sentPhysical = false;
+            if (!capsOn && (ch < 0xD800 || ch > 0xDFFF)) {
+                short vkScan = VkKeyScanExW(ch, hkl);
+                if (vkScan != -1) {
+                    ubyte shiftState = cast(ubyte)((vkScan >> 8) & 0xFF);
+                    WORD vk = cast(WORD)(vkScan & 0xFF);
+                    if ((shiftState & ~1) == 0 && vk != 0) {
+                        WORD sc = cast(WORD) MapVirtualKeyExW(vk, 0, hkl);
+                        if (sc != 0) {
+                            bool needShift = (shiftState & 1) != 0 && scLShift != 0;
+                            if (needShift) {
+                                sendKeyEvent(VK_LSHIFT, scLShift, 0);
+                                if (holdMs > 0) Thread.sleep(msecs(1));
+                            }
+                            sendKeyEvent(vk, sc, 0);
+                            if (holdMs > 0) Thread.sleep(msecs(holdMs));
+                            sendKeyEvent(vk, sc, KEYEVENTF_KEYUP);
+                            if (needShift) {
+                                if (holdMs > 0) Thread.sleep(msecs(1));
+                                sendKeyEvent(VK_LSHIFT, scLShift, KEYEVENTF_KEYUP);
+                            }
+                            sentPhysical = true;
+                        }
+                    }
+                }
+            }
 
-            inputs[1].type = INPUT_KEYBOARD;
-            inputs[1].ki.wScan = ch;
-            inputs[1].ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
-
-            SendInput(2, inputs.ptr, INPUT.sizeof);
+            if (!sentPhysical) {
+                sendKeyEvent(0, ch, KEYEVENTF_UNICODE);
+                if (holdMs > 0) Thread.sleep(msecs(holdMs));
+                sendKeyEvent(0, ch, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP);
+            }
         }
 
         ++i;
-        if (delay > 0 && i < utf16.length) {
-            Thread.sleep(msecs(delay));
+        if (gapMs > 0 && i < utf16.length) {
+            Thread.sleep(msecs(gapMs));
         }
     }
 }
@@ -1160,12 +1197,10 @@ private void applyProgressState(int mode, int pct) {
 private void layoutChildren(int w, int h) {
     if (g_ui.lblStatus is null) return;
     int pad = 14;
-    int hideW = 124;
     int navW = 104;
     int y = pad;
     MoveWindow(g_ui.btnNavMain, pad, y, navW, 28, TRUE);
     MoveWindow(g_ui.btnNavSettings, pad + navW + 6, y, navW + 8, 28, TRUE);
-    MoveWindow(g_ui.btnHide, w - pad - hideW, y, hideW, 28, TRUE);
 
     // Страница 0: Главная
     int my = y + 38;
@@ -1758,7 +1793,7 @@ private void applyWindowTheme(HWND hwnd) {
             auto emptyOrNull = dark ? ""w.ptr : null;
 
             foreach (c; [
-                g_ui.btnNavMain, g_ui.btnNavSettings, g_ui.btnHide, g_ui.btnModel,
+                g_ui.btnNavMain, g_ui.btnNavSettings, g_ui.btnModel,
                 g_ui.btnBrowseModel, g_ui.btnCopyLast, g_ui.btnClearLog,
                 g_ui.btnHotkey, g_ui.btnOpenReplacements, g_ui.btnOpenModelsDir,
                 g_ui.btnCheckUpdates, g_ui.editLog, g_ui.hwndTip,
@@ -2040,10 +2075,6 @@ private void installAllTooltips(HWND hwnd, bool add = true) {
         "Settings: microphone, language, hotkey, input mode, and theme.",
         "Настройки микрофона, языка, клавиши, ввода и темы."
     ), add);
-    setTooltipText(hwnd, g_ui.hwndTip, g_ui.btnHide, tr(
-        "Minimize window to the system tray (app keeps running).",
-        "Свернуть окно в системный трей (программа продолжит работать)."
-    ), add);
     setTooltipText(hwnd, g_ui.hwndTip, g_ui.btnModel, tr(
         "Load the selected model into RAM/VRAM or unload it to free memory.",
         "Загрузить выбранную модель в память (RAM/VRAM) или выгрузить её для освобождения памяти."
@@ -2148,7 +2179,6 @@ void uiRefreshLanguage() {
     SetWindowTextW(g_ui.hwnd, tr("Shepot — Voice Dictation", "Shepot — Голосовой ввод").toUTF16z());
     SetWindowTextW(g_ui.btnNavMain, tr("Main", "Главная").toUTF16z());
     SetWindowTextW(g_ui.btnNavSettings, tr("Settings", "Настройки").toUTF16z());
-    SetWindowTextW(g_ui.btnHide, tr("Hide to Tray", "Скрыть в трей").toUTF16z());
     applyModelButtonState(g_ui.modelLoaded, g_ui.modelLoading);
     SetWindowTextW(g_ui.lblModel, tr("Model:", "Модель:").toUTF16z());
     SetWindowTextW(g_ui.btnBrowseModel, tr("Browse...", "Обзор...").toUTF16z());
@@ -2223,9 +2253,6 @@ private extern (Windows) LRESULT windowProc(HWND hwnd, UINT msg, WPARAM wParam, 
                     0, 0, 0, 0, hwnd, cast(HMENU) cast(size_t) ID_NAV_SETTINGS, hInst, null);
                 g_ui.lblStatus = CreateWindowExW(0, "STATIC"w.ptr, tr("Initializing...", "Инициализация...").toUTF16z(),
                     WS_CHILD | WS_VISIBLE | SS_ENDELLIPSIS, 0, 0, 0, 0, hwnd, null, hInst, null);
-                g_ui.btnHide = CreateWindowExW(0, "BUTTON"w.ptr, tr("Hide to Tray", "Скрыть в трей").toUTF16z(),
-                    WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 0, 0,
-                    hwnd, cast(HMENU) cast(size_t) ID_BTN_HIDE, hInst, null);
                 g_ui.btnModel = CreateWindowExW(0, "BUTTON"w.ptr, tr("Load model", "Загрузить модель").toUTF16z(),
                     WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 0, 0,
                     hwnd, cast(HMENU) cast(size_t) ID_BTN_MODEL, hInst, null);
@@ -2346,7 +2373,7 @@ private extern (Windows) LRESULT windowProc(HWND hwnd, UINT msg, WPARAM wParam, 
                 SendMessageW(g_ui.btnModel, WM_SETFONT, cast(WPARAM) g_ui.fontBtnBold, TRUE);
                 foreach (ctrl; [
                     g_ui.btnNavMain, g_ui.btnNavSettings,
-                    g_ui.btnHide, g_ui.lblMic, g_ui.comboMic, g_ui.lblModel, g_ui.comboModel,
+                    g_ui.lblMic, g_ui.comboMic, g_ui.lblModel, g_ui.comboModel,
                     g_ui.btnBrowseModel, g_ui.lblLang, g_ui.comboLang, g_ui.lblHotkey, g_ui.btnHotkey,
                     g_ui.lblTimeout, g_ui.comboTimeout, g_ui.lblInputMode, g_ui.comboInputMode,
                     g_ui.lblCharDelay, g_ui.comboCharDelay,
@@ -2486,7 +2513,7 @@ private extern (Windows) LRESULT windowProc(HWND hwnd, UINT msg, WPARAM wParam, 
                     setActivePage(0);
                 } else if (id == ID_NAV_SETTINGS) {
                     setActivePage(1);
-                } else if (id == ID_BTN_HIDE || id == ID_TRAY_TOGGLE) {
+                } else if (id == ID_TRAY_TOGGLE) {
                     toggleWindowVisibility(hwnd);
                 } else if (id == ID_BTN_MODEL || id == ID_TRAY_MODEL_TOGGLE) {
                     if (g_ui.onModelToggle !is null) g_ui.onModelToggle();
@@ -2789,4 +2816,18 @@ private extern (Windows) LRESULT lowLevelMouseProc(int nCode, WPARAM wParam, LPA
         }
     }
     return CallNextHookEx(g_ui.mouseHook, nCode, wParam, lParam);
+}
+
+unittest {
+    int holdMs, gapMs;
+    splitCharDelay(0, holdMs, gapMs);
+    assert(holdMs == 0 && gapMs == 0);
+    splitCharDelay(1, holdMs, gapMs);
+    assert(holdMs == 1 && gapMs == 0);
+    splitCharDelay(3, holdMs, gapMs);
+    assert(holdMs == 1 && gapMs == 2);
+    splitCharDelay(20, holdMs, gapMs);
+    assert(holdMs == 10 && gapMs == 10);
+    splitCharDelay(50, holdMs, gapMs);
+    assert(holdMs == 25 && gapMs == 25);
 }
